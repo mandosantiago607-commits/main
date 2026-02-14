@@ -1,0 +1,108 @@
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error
+
+CSV_PATH = "gamelogs.csv"  # <-- change this
+
+# ----------------------------
+# 1) Load and sort data
+# ----------------------------
+df = pd.read_csv(CSV_PATH)
+df["date"] = pd.to_datetime(df["date"])
+df = df.sort_values(["player", "date"]).reset_index(drop=True)
+
+# Choose which stats to use as inputs
+STAT_COLS = ["pts", "reb", "ast", "stl", "blk", "tov", "min"]
+
+# ----------------------------
+# 2) Create rolling features
+# ----------------------------
+def add_rolling_features(data: pd.DataFrame, windows=(3, 5, 10)) -> pd.DataFrame:
+    out = data.copy()
+    g = out.groupby("player", group_keys=False)
+
+    # Lag raw stats (previous game values)
+    for c in STAT_COLS:
+        out[f"{c}_lag1"] = g[c].shift(1)
+
+    # Rolling averages (using previous games only)
+    for w in windows:
+        for c in STAT_COLS:
+            out[f"{c}_ra{w}"] = g[c].shift(1).rolling(w).mean()
+
+    # Optional: rolling "trend" (recent avg minus longer avg)
+    out["pts_trend_3v10"] = out["pts_ra3"] - out["pts_ra10"]
+
+    return out
+
+df = add_rolling_features(df)
+
+# ----------------------------
+# 3) Define target: next game points
+#    For each row (a game), target is that player's NEXT game's points
+# ----------------------------
+df["target_next_pts"] = df.groupby("player")["pts"].shift(-1)
+
+# Drop rows where we can't build features or target
+feature_cols = ["player"] + [c for c in df.columns if c.endswith(("lag1", "ra3", "ra5", "ra10"))] + ["pts_trend_3v10"]
+model_df = df.dropna(subset=feature_cols + ["target_next_pts"]).copy()
+
+X = model_df[feature_cols]
+y = model_df["target_next_pts"]
+
+# ----------------------------
+# 4) Train/test split
+#    (Simple random split; for stricter time-based evaluation, use last X% as test)
+# ----------------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+
+# Preprocess: one-hot encode player, impute missing numeric
+categorical = ["player"]
+numeric = [c for c in feature_cols if c != "player"]
+
+preprocess = ColumnTransformer(
+    transformers=[
+        ("cat", OneHotEncoder(handle_unknown="ignore"), categorical),
+        ("num", Pipeline([("impute", SimpleImputer(strategy="median"))]), numeric),
+    ]
+)
+
+model = RandomForestRegressor(
+    n_estimators=400,
+    random_state=42,
+    min_samples_leaf=3,
+    n_jobs=-1
+)
+
+pipe = Pipeline([("prep", preprocess), ("model", model)])
+pipe.fit(X_train, y_train)
+
+pred = pipe.predict(X_test)
+mae = mean_absolute_error(y_test, pred)
+print(f"Test MAE (points): {mae:.2f}")
+
+# ----------------------------
+# 5) Predict next-game points for each player using their latest game row
+# ----------------------------
+latest_rows = df.sort_values(["player", "date"]).groupby("player").tail(1)
+latest_rows = latest_rows.dropna(subset=feature_cols)  # ensure features exist
+
+latest_X = latest_rows[feature_cols]
+latest_pred = pipe.predict(latest_X)
+
+pred_table = pd.DataFrame({
+    "player": latest_rows["player"].values,
+    "last_game_date": latest_rows["date"].dt.date.values,
+    "pred_next_pts": np.round(latest_pred, 1)
+}).sort_values("pred_next_pts", ascending=False)
+
+print("\nNext game point predictions (based on latest available game):")
+print(pred_table.to_string(index=False))
